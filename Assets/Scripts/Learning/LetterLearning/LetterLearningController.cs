@@ -23,6 +23,9 @@ public class LetterLearningController : MonoBehaviour
     [Range(0, 100)]
     public int minimumSuccessScore = 70;
 
+    [Range(0, 100)]
+    public int staticLetterMinimumSuccessScore = 55;
+
     private LearningItemData[] letterItems;
     private int currentIndex = 0;
 
@@ -363,9 +366,11 @@ public class LetterLearningController : MonoBehaviour
             result.predictedLabel ==
             currentItem.modelLabel;
 
-        bool success =
-            correctLabel &&
-            score >= minimumSuccessScore;
+        int requiredScore = YarenRecognitionService.IsDynamicLetter(currentItem.modelLabel)
+            ? minimumSuccessScore
+            : staticLetterMinimumSuccessScore;
+
+        bool success = correctLabel && score >= requiredScore;
 
         if (success)
         {
@@ -392,12 +397,13 @@ public class LetterLearningController : MonoBehaviour
                     .PlayMistake();
             }
 
-            feedbackText.text =
-                "TEKRAR DENE" +
-                "\nTAHMİN: " +
-                result.predictedLabel +
-                " | SKOR: %" +
-                score;
+            if (string.IsNullOrEmpty(result.predictedLabel))
+                feedbackText.text = "İŞARET TANINAMADI\nTekrar dene.";
+            else if (correctLabel)
+                feedbackText.text = "DOĞRU TAHMİN, DÜŞÜK GÜVEN\nSKOR: %" + score;
+            else
+                feedbackText.text = "TEKRAR DENE\nTAHMİN: " + result.predictedLabel
+                    + " | SKOR: %" + score;
         }
 
         recognitionInProgress = false;
