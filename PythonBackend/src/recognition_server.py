@@ -14,7 +14,7 @@ from pydantic import BaseModel
 
 from .letter_pipeline import (
     is_dynamic_letter, extract_frame, normalize_sequence, predict_label,
-    static_probabilities, load_dynamic_bundle, MIN_HAND_FRAMES, THRESHOLD
+    static_probabilities, load_dynamic_bundle, dynamic_probabilities, MIN_HAND_FRAMES, THRESHOLD
 )
 
 
@@ -73,11 +73,19 @@ WORD_FRAME_INTERVAL_MS = 33
 # HARF MODELİ
 # =========================================================
 
-letter_model = joblib.load(
-    LETTER_MODEL_PATH
-)
-
-letter_model.n_jobs = 1
+# Candidate is a portable Random Forest trained on the user's 24 static classes.
+# The old pickle remains a fallback and is never overwritten.
+from .static_letter_v2 import PortableForest
+static_model_path = PROJECT_ROOT / "models" / "alphabet_rf_v2.npz"
+try:
+    letter_model = PortableForest(static_model_path)
+    static_letter_version = "RF V2"
+except Exception as error:
+    print("RF V2 kullanilamadi, eski harf modeline donuluyor:", error)
+    letter_model = joblib.load(LETTER_MODEL_PATH)
+    letter_model.n_jobs = 1
+    static_letter_version = "RF V1"
+print("Statik harf modeli:", static_letter_version)
 
 # Optional candidate. Missing or incompatible files must not break the word model.
 try:
@@ -393,6 +401,7 @@ def health():
     return {
         "status": "ok",
         "dynamicLetterReady": dynamic_letter_bundle is not None,
+        "staticLetterModel": static_letter_version,
         "staticLetterClasses": [str(c) for c in letter_model.classes_],
         "wordClasses": len(
             word_class_names
@@ -453,8 +462,14 @@ def recognize(
                     print(f"HARF GRU: Yetersiz el algisi {valid_count}/30")
                     return failed
                 model, labels, mean, std = dynamic_letter_bundle
-                x = (normalize_sequence(sequence) - mean) / std
-                probabilities = model(x[None], training=False).numpy()[0]
+                # All six Turkish dynamic variants in the supplied data use both hands.
+                # This is a conservative coverage check, not a trained negative classifier.
+                present = np.any(np.abs(np.asarray(sequence).reshape(30, 2, 63)) > 1e-8, axis=2)
+                both_count = int(np.sum(present.all(axis=1)))
+                if both_count < 18:
+                    print(f"HARF GRU: Iki el yeterince gorunmuyor {both_count}/30")
+                    return failed
+                probabilities = dynamic_probabilities(model, sequence, mean, std)
                 label, confidence, scores = predict_label(probabilities, labels, THRESHOLD)
                 print(f"HARF GRU | El: {valid_count}/30 | {label} %{confidence*100:.2f} | {scores}")
                 if label == "RED":
@@ -480,7 +495,7 @@ def recognize(
         best = int(np.argmax(probabilities))
         label = str(letter_model.classes_[best])
         confidence = float(probabilities[best])
-        print(f"HARF RF | El: {len(observations)}/{len(frames)} | {label} %{confidence*100:.2f}")
+        print(f"HARF {static_letter_version} | El: {len(observations)}/{len(frames)} | {label} %{confidence*100:.2f}")
         return RecognitionResult(predictedLabel=label, confidence=confidence)
 
 

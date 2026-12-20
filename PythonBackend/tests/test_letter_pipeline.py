@@ -40,5 +40,30 @@ class LetterPipelineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             self.assertIsNone(load_dynamic_bundle(Path(directory), None))
 
+
+class TrainedModelTests(unittest.TestCase):
+    def test_static_mirror_invariant(self):
+        from src.static_letter_v2 import PortableForest,mirror_hands
+        path=Path(__file__).resolve().parents[1]/"models"/"alphabet_rf_v2.npz"
+        if not path.exists(): self.skipTest("Optional trained RF absent")
+        model=PortableForest(path)
+        x=np.random.default_rng(7).normal(0,.3,(3,126)).astype(np.float32)
+        p=model.predict_proba(x)
+        self.assertEqual(p.shape,(3,24))
+        np.testing.assert_allclose(p.sum(1),1.,atol=1e-5)
+        np.testing.assert_allclose(p,model.predict_proba(mirror_hands(x)),atol=1e-6)
+
+    def test_dynamic_portable_bundle(self):
+        from src.letter_pipeline import dynamic_probabilities
+        from src.dynamic_letter_v2 import mirror_raw
+        path=Path(__file__).resolve().parents[1]/"models"/"dynamic_letters_gru_robust_v2.npz"
+        if not path.exists(): self.skipTest("Optional trained GRU absent")
+        model,labels,mean,std=load_dynamic_bundle(path.parent,None)
+        x=np.random.default_rng(9).uniform(.1,.9,(30,126)).astype(np.float32)
+        p=dynamic_probabilities(model,x,mean,std)
+        self.assertEqual(len(p),6)
+        self.assertAlmostEqual(float(p.sum()),1.,places=5)
+        np.testing.assert_allclose(p,dynamic_probabilities(model,mirror_raw(x[None])[0],mean,std),atol=2e-5)
+
 if __name__ == "__main__":
     unittest.main()

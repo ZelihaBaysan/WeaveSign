@@ -105,3 +105,10 @@ InitTestScene*.unity*
 
 # Auto-generated scenes by play mode tests
 /[Aa]ssets/[Ii]nit[Tt]est[Ss]cene*.unity*
+
+# Local recordings and unreviewed future training artifacts remain private.
+PythonBackend/models/dynamic_letters_gru_v2.keras
+PythonBackend/models/dynamic_letters_labels_v2.json
+PythonBackend/models/dynamic_letters_scaler_v2.npz
+PythonBackend/outputs/
+**/__pycache__/

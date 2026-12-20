@@ -1,24 +1,26 @@
-# Harf tanıma geliştirme dalı
+# Harf tanıma V2
 
-- Kelime GRU modeli ve kelime özellik çıkarma yolu korunur.
-- 24 statik harf: mevcut Random Forest, üç yeni kamera karesinin olasılık ortalaması.
-- Ğ, İ, Ö, Ş, Ü: 30 kare, ayrı dinamik GRU V2. Ğ_v1 ve Ğ_v2 olasılıkları toplanır.
-- Hedef harf sadece model ailesini seçer; tahmin veya güven değerine eklenmez.
-- Harf öğrenme ekranında statik kabul eşiği %55, dinamik eşik %70. Bu geçici ayar canlı testle tekrar belirlenmelidir; düello ve kelime eşikleri değiştirilmedi.
-- Dinamik model dosyaları eksikse bu harfler reddedilir; rastgele RF tahmini yapılmaz.
-- Yeni model eğitilmeden doğruluk artışı iddia edilemez.
+- Kelime GRU, kelime etiketleri, scaler ve kelime özellik çıkarma yolu korunmuştur.
+- Statik 24 harf: 3 kamera karesi, olasılık ortalaması; yeni taşınabilir Random Forest el yönü/ayna ve küçük açı değişimlerine yönelik artırılmış eğitim, eklem mesafeleri ve kamera örneği ağırlıkları kullanır. Model yoksa eski RF çalışır.
+- Ğ, İ, Ö, Ş, Ü: 30 kare, ayrı 48 birimli gerçek GRU (güncelleme ve sıfırlama kapıları; NumPy ile eğitim/çıkarım). Ğ_v1 ve Ğ_v2 olasılıkları toplanır. Öğrenilen model, ön işleme ve scaler tek NPZ dosyasındadır. Eski 30 kelimelik TensorFlow GRU ayrı kalır.
+- Hedef harf yalnızca model ailesini seçer, tahmini veya güveni artırmaz. Harf öğrenmede statik %55, dinamik %70 kabul eşiği kullanılır; diğer oyun kuralları değiştirilmez.
+- Dinamik harf verisinde yalnızca bilinen işaretler vardır; gerçek ilgisiz el hareketlerinin ayrı sınıfı bulunmadığından düşük güven ve iki-el görünürlüğü kontrolü yapılır. Bu kontroller ilgisiz hareketleri güvenilir biçimde reddedeceği anlamına gelmez.
+- Ham eğitim verisini veya izinsiz yeni model dosyalarını depoya eklemeyin. Bu V2 ağırlıkları yayın izniyle PythonBackend/models altında bulunur.
 
-## Windows
+## Windows çalıştırma
 
-Unity Play modunu ve kamerayı kullanan uygulamaları kapatın.
-`PythonBackend/tools/harf_modeli.bat` dosyasını açın.
-1. Eski NPZ dosyasını değiştirmeden yeni veri toplayın. S/Space kaydı başlatır, Q çıkış; her kayıt saklanır. 6 gösterim ve DIGER için 15 örnek. DIGER için farklı ilgisiz duruşlar yapın. Mümkünse kayıtları farklı oturumlara, mesafelere ve kişilere dağıtın.
-2. V2 eğitimini başlatın. Eski veriler + yeni eğitim örnekleri kullanılır; her yeni sınıfın son 5 örneği teste ayrılır. Rapor `WeaveSign-B/outputs/dynamic_letters_report_v2.json` altında oluşur. Aynı oturum örnekleri içerebileceği için bağımsız kişi testi yerine geçmez.
-3. Yeni modelin kamera testini yapın (Space/S, Q).
-4. Sunucuyu yeniden başlatın. `/health` içinde `dynamicLetterReady: true` görünmeli.
-5. Unity'de 29 harfi ve örnek kelimeleri yeniden deneyin.
+1. Unity Play modunu durdurun ve daha önce çalışan Uvicorn terminalinde Ctrl+C basın.
+2. PythonBackend/models klasöründeki V2 dosyalarını kontrol edin: alphabet_rf_v2.npz ve dynamic_letters_gru_robust_v2.npz.
+3. WeaveSign_Harf_Sunucu.bat dosyasını açın. Sunucu /health cevabında staticLetterModel: RF V2 ve dynamicLetterReady: true görünmeli.
+4. Unity Play ile 29 harfi, ardından örnek 30 kelime sınıfını test edin. Her doğru görünen yüzde genel model doğruluğu değil, tek tahminin güven skorudur.
 
-Araç `%USERPROFILE%/Desktop/WeaveSign-B` veri klasörünü ve mevcut .venv'yi kullanır. Model dosyalarını deney dalının PythonBackend/models klasörüne yazar; eski model dosyalarının üzerine yazmaz. Eğitim verisini GitHub'a yüklemez. Alternatif yollar için `WEAVESIGN_TRAINING_ROOT` ve `WEAVESIGN_MODEL_DIR` ortam değişkenlerini kullanın ve Python aracını doğrudan çalıştırın.
+## Yeniden eğitim (geliştirici)
 
-Gerekli bağımlılıklar: mevcut WeaveSign Python ortamı (TensorFlow, MediaPipe, OpenCV, NumPy, scikit-learn).
-Teknik test: `python -m unittest discover -s PythonBackend/tests -p "test_letter_pipeline.py"`.
+PythonBackend klasöründen mevcut verilerle:
+
+- python tools/train_static_v2.py /path/alphabet_landmarks_with_cedilla.csv /path/output
+- python tools/train_dynamic_portable_v2.py /path/dynamic_turkish_letters.npz /path/output
+- python tools/train_dynamic_robust_v2.py /path/dynamic_turkish_letters.npz /path/output
+- python -m unittest discover -s tests -p "test_letter_pipeline.py"
+
+Model değerlendirme: sıralı eğitim/doğrulama/test ayrımı; kayıt veya kişi kimlikleri olmadığından aynı oturumdan yakın örnek olabilir. Simüle edilmiş değişimler gerçek yeni kamera kaydı yerine geçmez. Yeni bağımsız kayıt ve özellikle ilgisiz el hareketi verisi eklenmeli. harf_modeli.bat aracı yeni kayıt ve gelecekte ayrı Keras deneyi için kullanılabilir. Taşınabilir GRU mevcutsa sunucu varsayılan olarak onu kullanır.

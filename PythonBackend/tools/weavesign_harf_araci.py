@@ -15,7 +15,7 @@ sys.path.insert(0, str(BACKEND))
 from src.letter_pipeline import (
     SIGNS, OTHER, TARGETS, N_FRAMES, N_FEATURES, MIN_HAND_FRAMES,
     THRESHOLD, N_SAMPLES, canonical, predict_label, normalize_sequence,
-    normalize_batch, extract_frame
+    normalize_batch, extract_frame, load_dynamic_bundle, dynamic_probabilities
 )
 
 ROOT = Path(os.environ.get("WEAVESIGN_TRAINING_ROOT", str(BACKEND))).resolve()
@@ -120,11 +120,19 @@ def camera_loop(mode, sample_count=N_SAMPLES):
         sequences, labels = list(X), list(y)
         print('Daha once kaydedilen yeni veriler bulundu; devam ediliyor.')
     if mode == 'test':
-        import tensorflow as tf
-        model = tf.keras.models.load_model(MODEL)
-        classes = json.loads(LABELS.read_text(encoding='utf-8'))
-        with np.load(SCALER) as s:
-            mean, std = s['mean'], s['std']
+        # The default live test uses the installed trained portable GRU.
+        # If the optional fresh-data Keras model was just trained, test it explicitly.
+        if all(p.exists() for p in (MODEL, LABELS, SCALER)):
+            import tensorflow as tf
+            model = tf.keras.models.load_model(MODEL)
+            classes = json.loads(LABELS.read_text(encoding='utf-8'))
+            with np.load(SCALER) as s:
+                mean, std = s['mean'], s['std']
+        else:
+            bundle = load_dynamic_bundle(MODELS, None)
+            if bundle is None:
+                raise FileNotFoundError("Egitilmis harf GRU modeli bulunamadi.")
+            model, classes, mean, std = bundle
     options = mp.tasks.vision.HandLandmarkerOptions(
         base_options=mp.tasks.BaseOptions(model_asset_path=str(HAND_MODEL)),
         running_mode=mp.tasks.vision.RunningMode.VIDEO,
@@ -174,8 +182,7 @@ def camera_loop(mode, sample_count=N_SAMPLES):
                 save_data(sequences, labels)
                 print(f'{target}: {labels.count(target)}/{sample_count} kaydedildi.')
             else:
-                seq = (normalize_sequence(clip) - mean) / std
-                probs = model(seq[None], training=False).numpy()[0]
+                probs = dynamic_probabilities(model, clip, mean, std)
                 lab, conf, scores = predict_label(probs, classes, THRESHOLD)
                 top = max(scores, key=scores.get)
                 show = DISPLAY.get(top, 'G-breve' if top == 'Ğ' else top)

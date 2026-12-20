@@ -90,6 +90,13 @@ def static_probabilities(model, features):
 def load_dynamic_bundle(directory, keras):
     """Return a validated optional V2 bundle. No fallback to an incompatible model."""
     import json
+    from .dynamic_letter_v2 import NumpyGRU
+    portable = directory / "dynamic_letters_gru_robust_v2.npz"
+    if portable.is_file():
+        model, labels, mean, std = NumpyGRU.load(portable)
+        if len(labels) != len(SIGNS) or set(labels) != set(SIGNS):
+            raise ValueError("Portable GRU etiketleri uyumsuz.")
+        return model, labels, mean, std
     files = [directory / "dynamic_letters_gru_v2.keras",
              directory / "dynamic_letters_labels_v2.json",
              directory / "dynamic_letters_scaler_v2.npz"]
@@ -106,3 +113,11 @@ def load_dynamic_bundle(directory, keras):
     if tuple(model.input_shape[1:]) != (N_FRAMES, N_FEATURES) or model.output_shape[-1] != len(labels):
         raise ValueError("Dinamik harf model boyutu uyumsuz.")
     return model, labels, mean, std
+
+def dynamic_probabilities(model, sequence, mean, std):
+    """Use the exact preprocessing, scaler and mirror averaging used during validation."""
+    from .dynamic_letter_v2 import NumpyGRU, portable_predict
+    if isinstance(model, NumpyGRU):
+        return portable_predict(model, mean, std, np.asarray(sequence)[None])[0]
+    x = (normalize_sequence(sequence) - mean) / std
+    return np.asarray(model(x[None], training=False))[0]
