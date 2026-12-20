@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.Linq;
 using UnityEngine;
 using UnityEngine.UI;
@@ -21,6 +22,8 @@ public class WordLearningController : MonoBehaviour
 
     [Header("Recognition")]
     public RecognitionServiceBase recognitionService;
+    public WeakWordTracker weakWordTracker;
+    public StreakManager streakManager;
 
     [Range(0, 100)]
     public int minimumSuccessScore = 70;
@@ -28,6 +31,10 @@ public class WordLearningController : MonoBehaviour
     private LearningItemData[] wordItems;
     private int currentIndex = 0;
     private bool recognitionInProgress = false;
+
+    // Zayıf kelime tekrar sistemi
+    private List<string> weakPracticeWords;
+    private int weakPracticeIndex = -1;
 
 
     void Start()
@@ -271,6 +278,51 @@ public class WordLearningController : MonoBehaviour
                 return
                     "Serçe parmak açık tutulur ve el bilekten sağa-sola hareket ettirilir.";
 
+
+            // =================================================
+            // YENİ KELİMELER
+            // =================================================
+
+            case "su":
+                return
+                    "Sağ el yumruk yapılır, başparmak açık tutulur ve ağza doğru götürülür.";
+
+            case "okul":
+                return
+                    "Sağ el ağız hizasında düz tutulur. Parmaklar bitişik ve avuç içi kendinize bakacak şekilde el öne ve arkaya hareket ettirilir.";
+
+            case "kitap":
+                return
+                    "İki elin işaret parmakları açık ve kıvrık, diğer parmaklar kapalı tutulur. İşaret parmakları zıt yöndeyken eller bilekten yukarı ve aşağı hareket ettirilir.";
+
+            case "ogretmen":
+                return
+                    "Sağ işaret parmağı açık, diğer parmaklar kapalıyken el bilekten öne doğru sallanır. Ardından sağ el göğüs hizasında tutulur ve parmaklar açılıp kapatılır.";
+
+            case "ogrenci":
+                return
+                    "Sağ el ağız hizasında ileri-geri hareket ettirilir. Ardından işaret parmağı ve başparmak açık şekilde göğüs ortasına getirilir ve açık el iki kez bele dokundurulur.";
+
+            case "yardim":
+                return
+                    "Sağ el açık tutulur ve avuç içi sol kola dokundurulur.";
+
+            case "hastane":
+                return
+                    "Sağ elin işaret ve başparmağı sol bileği tutar. Ardından iki elin işaret ve başparmakları açık, avuç içleri birbirine bakacak şekilde göğüs hizasından aşağı hareket ettirilir.";
+
+            case "para":
+                return
+                    "Sağ el göğüs hizasında tutulur. İşaret parmağı ve başparmak birbirine sürtülür, diğer parmaklar kapalıdır.";
+
+            case "gunaydin":
+                return
+                    "Sağ el T şeklindeyken öne doğru hareket ettirilir ve işaret parmağı ile başparmak açılır. Ardından iki el göğüs hizasında birleştirilip bilekten aşağı kıvrılır. Son olarak sağ yumruk sol el üzerine konur ve iki el öne doğru açılır.";
+
+            case "gorusmek":
+                return
+                    "İki el göğüs hizasında tutulur. Her iki elin işaret ve orta parmakları açık, diğer parmakları kapalıdır. Açık parmakların uçları birbirine yaklaştırılır.";
+
             default:
                 return
                     "Görseldeki el şeklini ve hareket yönünü takip edin.";
@@ -409,6 +461,131 @@ public class WordLearningController : MonoBehaviour
 
 
     // =====================================================
+    // ZAYIF KELİME TEKRARI
+    // =====================================================
+
+    public void StartWeakWordPractice()
+    {
+        if (
+            weakWordTracker == null ||
+            recognitionInProgress
+        )
+        {
+            return;
+        }
+
+
+        weakPracticeWords =
+            weakWordTracker.GetWeakestWords(3);
+
+
+        if (
+            weakPracticeWords == null ||
+            weakPracticeWords.Count == 0
+        )
+        {
+            Debug.Log(
+                "Henüz zayıf kelime verisi yok."
+            );
+
+            if (feedbackText != null)
+            {
+                feedbackText.text =
+                    "ÖNCE BİRAZ PRATİK YAP";
+            }
+
+            return;
+        }
+
+
+        weakPracticeIndex = 0;
+
+        Debug.Log(
+            "Zayıf kelime tekrarı başladı: " +
+            string.Join(
+                ", ",
+                weakPracticeWords
+            )
+        );
+
+        OpenWeakPracticeWord();
+    }
+
+
+    void OpenWeakPracticeWord()
+    {
+        if (
+            weakPracticeWords == null ||
+            weakPracticeIndex < 0 ||
+            weakPracticeIndex >= weakPracticeWords.Count
+        )
+        {
+            weakPracticeIndex = -1;
+
+            if (feedbackText != null)
+            {
+                feedbackText.text =
+                    "ZAYIF KELİME TEKRARI TAMAMLANDI";
+            }
+
+            Debug.Log(
+                "Zayıf kelime tekrarı tamamlandı."
+            );
+
+            return;
+        }
+
+
+        string targetWord =
+            weakPracticeWords[
+                weakPracticeIndex
+            ];
+
+
+        for (
+            int i = 0;
+            i < wordItems.Length;
+            i++
+        )
+        {
+            if (
+                string.Equals(
+                    wordItems[i].modelLabel,
+                    targetWord,
+                    StringComparison.OrdinalIgnoreCase
+                )
+            )
+            {
+                currentIndex = i;
+
+                UpdateWordDisplay();
+
+                Debug.Log(
+                    "Zayıf kelime "
+                    + (weakPracticeIndex + 1)
+                    + "/"
+                    + weakPracticeWords.Count
+                    + ": "
+                    + targetWord
+                );
+
+                return;
+            }
+        }
+
+
+        Debug.LogWarning(
+            "Zayıf kelime listede bulunamadı: "
+            + targetWord
+        );
+
+        weakPracticeIndex++;
+
+        OpenWeakPracticeWord();
+    }
+
+
+    // =====================================================
     // KELİME SEÇİM PANELİ
     // =====================================================
 
@@ -444,6 +621,9 @@ public class WordLearningController : MonoBehaviour
         {
             return;
         }
+
+        // Manuel kelime seçilirse zayıf tekrar modundan çık
+        weakPracticeIndex = -1;
 
         currentIndex = index;
 
@@ -569,6 +749,39 @@ public class WordLearningController : MonoBehaviour
             minimumSuccessScore;
 
 
+        // =================================================
+        // SONUCU ZAYIF KELİME TRACKER'A KAYDET
+        // =================================================
+
+        if (weakWordTracker != null)
+        {
+            weakWordTracker.RecordResult(
+                currentItem.modelLabel,
+                score,
+                success
+            );
+        }
+
+
+        // =================================================
+        // GÜNLÜK STREAK KAYDI
+        // =================================================
+
+        if (streakManager != null)
+        {
+            streakManager.RegisterPractice();
+
+            Debug.Log(
+                "Günlük streak kontrol edildi. Mevcut seri: "
+                + streakManager.CurrentStreak
+            );
+        }
+
+
+        // =================================================
+        // SONUÇ MESAJI
+        // =================================================
+
         if (success)
         {
             if (
@@ -613,5 +826,22 @@ public class WordLearningController : MonoBehaviour
 
         recognitionInProgress =
             false;
+
+
+        // =================================================
+        // ZAYIF KELİME MODUNDAYSA SIRADAKİNE GEÇ
+        // =================================================
+
+        if (weakPracticeIndex >= 0)
+        {
+            // Kullanıcı sonucu kısa süre görsün
+            yield return new WaitForSeconds(
+                1.2f
+            );
+
+            weakPracticeIndex++;
+
+            OpenWeakPracticeWord();
+        }
     }
 }

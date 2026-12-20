@@ -1,6 +1,7 @@
 from pathlib import Path
 import base64
 import json
+from time import perf_counter
 
 import cv2
 import joblib
@@ -13,11 +14,10 @@ from pydantic import BaseModel
 
 
 # =========================================================
-# PATHLER
+# PATHS
 # =========================================================
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-
 
 LETTER_MODEL_PATH = (
     PROJECT_ROOT
@@ -25,10 +25,22 @@ LETTER_MODEL_PATH = (
     / "alphabet_random_forest_with_cedilla.pkl"
 )
 
-WORD_MODEL_PATH = (
+WORD_GRU_MODEL_PATH = (
     PROJECT_ROOT
     / "models"
-    / "word_random_forest.pkl"
+    / "dynamic_words_gru.keras"
+)
+
+WORD_LABEL_PATH = (
+    PROJECT_ROOT
+    / "models"
+    / "dynamic_words_labels.json"
+)
+
+WORD_SCALER_PATH = (
+    PROJECT_ROOT
+    / "models"
+    / "dynamic_words_scaler.npz"
 )
 
 HAND_MODEL_PATH = (
@@ -38,32 +50,22 @@ HAND_MODEL_PATH = (
 )
 
 
-# Yeni GRU dosyalari
-DYNAMIC_WORD_MODEL_PATH = (
-    PROJECT_ROOT
-    / "models"
-    / "dynamic_words_gru.keras"
-)
-
-DYNAMIC_WORD_LABEL_PATH = (
-    PROJECT_ROOT
-    / "models"
-    / "dynamic_words_labels.json"
-)
-
-DYNAMIC_WORD_SCALER_PATH = (
-    PROJECT_ROOT
-    / "models"
-    / "dynamic_words_scaler.npz"
-)
-
+# =========================================================
+# AYARLAR
+# =========================================================
 
 SEQUENCE_LENGTH = 30
 FEATURE_COUNT = 126
 
+# False yaparak eski IMAGE moduyla karsilastirabilirsiniz.
+WORD_USE_VIDEO_MODE = True
+# Unity su anda gercek kare zamanlarini gondermiyor.
+# 30 FPS varsayimiyla artan zaman damgalari kullanilir.
+WORD_FRAME_INTERVAL_MS = 33
+
 
 # =========================================================
-# RANDOM FOREST MODELLERI
+# HARF MODELİ
 # =========================================================
 
 letter_model = joblib.load(
@@ -73,47 +75,37 @@ letter_model = joblib.load(
 letter_model.n_jobs = 1
 
 
-word_model = joblib.load(
-    WORD_MODEL_PATH
-)
-
-word_model.n_jobs = 1
-
-
 # =========================================================
-# GRU MODELI
+# GRU KELİME MODELİ
 # =========================================================
 
-dynamic_word_model = tf.keras.models.load_model(
-    DYNAMIC_WORD_MODEL_PATH
+word_model = tf.keras.models.load_model(
+    WORD_GRU_MODEL_PATH
 )
-
 
 with open(
-    DYNAMIC_WORD_LABEL_PATH,
+    WORD_LABEL_PATH,
     "r",
     encoding="utf-8"
 ) as file:
-    dynamic_word_labels = json.load(file)
+    word_class_names = json.load(file)
 
-
-dynamic_scaler = np.load(
-    DYNAMIC_WORD_SCALER_PATH
+word_scaler = np.load(
+    WORD_SCALER_PATH
 )
 
-
-dynamic_mean = np.squeeze(
-    dynamic_scaler["mean"]
+word_mean = np.squeeze(
+    word_scaler["mean"]
 )
 
-dynamic_std = np.squeeze(
-    dynamic_scaler["std"]
+word_std = np.squeeze(
+    word_scaler["std"]
 )
 
 
 print(
     "GRU kelime siniflari:",
-    dynamic_word_labels
+    word_class_names
 )
 
 
@@ -137,17 +129,13 @@ RunningMode = (
 
 
 hand_options = HandLandmarkerOptions(
-
     base_options=BaseOptions(
         model_asset_path=str(
             HAND_MODEL_PATH
         )
     ),
-
     running_mode=RunningMode.IMAGE,
-
     num_hands=2,
-
     min_hand_detection_confidence=0.3,
     min_hand_presence_confidence=0.3,
     min_tracking_confidence=0.3
@@ -161,114 +149,116 @@ hand_detector = (
 )
 
 
+# Kelime dizileri icin ayri bir detector. Her istekte yeni takip
+# oturumu acilir, boylece onceki kelimenin takibi tasinmaz.
+word_hand_options = HandLandmarkerOptions(
+    base_options=BaseOptions(model_asset_path=str(HAND_MODEL_PATH)),
+    running_mode=RunningMode.VIDEO,
+    num_hands=2,
+    min_hand_detection_confidence=0.3,
+    min_hand_presence_confidence=0.3,
+    min_tracking_confidence=0.3
+)
+
+
 # =========================================================
-# LANDMARK NORMALIZASYONU
+# NORMALİZASYON
 # =========================================================
 
-def normalize_hand(
-    hand_landmarks
-):
+def normalize_hand(landmarks):
 
-    wrist = hand_landmarks[0]
+    points = np.array(
+        [
+            [lm.x, lm.y, lm.z]
+            for lm in landmarks
+        ],
+        dtype=np.float32
+    )
 
-    middle_mcp = hand_landmarks[9]
+    wrist = points[0].copy()
 
+    points = points - wrist
 
-    scale = (
-        (
-            middle_mcp.x
-            - wrist.x
-        ) ** 2
-        +
-        (
-            middle_mcp.y
-            - wrist.y
-        ) ** 2
-        +
-        (
-            middle_mcp.z
-            - wrist.z
-        ) ** 2
-    ) ** 0.5
-
+    scale = np.linalg.norm(
+        points[9]
+    )
 
     if scale < 1e-6:
         scale = 1.0
 
+    points = points / scale
 
-    features = []
+    return points.flatten()
 
-
-    for landmark in hand_landmarks:
-
-        features.extend([
-            (
-                landmark.x
-                - wrist.x
-            ) / scale,
-
-            (
-                landmark.y
-                - wrist.y
-            ) / scale,
-
-            (
-                landmark.z
-                - wrist.z
-            ) / scale
-        ])
-
-
-    return features
-
-
-# =========================================================
-# MEDIAPIPE RESULT -> 126 FEATURE
-# =========================================================
 
 def extract_features_from_result(
     result
 ):
 
-    left_hand = [0.0] * 63
-    right_hand = [0.0] * 63
+    left_hand = np.zeros(
+        63,
+        dtype=np.float32
+    )
 
+    right_hand = np.zeros(
+        63,
+        dtype=np.float32
+    )
 
     if not result.hand_landmarks:
-        return None
 
+        return np.concatenate(
+            [
+                left_hand,
+                right_hand
+            ]
+        )
 
-    for i, hand_landmarks in enumerate(
+    for i, landmarks in enumerate(
         result.hand_landmarks
     ):
 
-        handedness = (
-            result.handedness[i][0]
-            .category_name
-        )
-
-
         features = normalize_hand(
-            hand_landmarks
+            landmarks
         )
 
+        hand_name = None
 
-        if handedness == "Left":
+        if (
+            result.handedness
+            and i < len(result.handedness)
+            and len(result.handedness[i]) > 0
+        ):
+
+            hand_name = (
+                result.handedness[i][0]
+                .category_name
+            )
+
+        if hand_name == "Left":
+
             left_hand = features
 
-        elif handedness == "Right":
+        elif hand_name == "Right":
+
             right_hand = features
 
-
-    return left_hand + right_hand
+    return np.concatenate(
+        [
+            left_hand,
+            right_hand
+        ]
+    )
 
 
 # =========================================================
-# BASE64 -> FRAME
+# BASE64 -> FEATURE
 # =========================================================
 
-def decode_base64_image(
-    image_base64: str
+def features_from_base64(
+    image_base64: str,
+    video_detector=None,
+    timestamp_ms: int = 0
 ):
 
     try:
@@ -276,89 +266,61 @@ def decode_base64_image(
         if "," in image_base64:
 
             image_base64 = (
-                image_base64
-                .split(",", 1)[1]
+                image_base64.split(
+                    ",",
+                    1
+                )[1]
             )
 
-
-        image_bytes = (
-            base64.b64decode(
-                image_base64
-            )
+        image_bytes = base64.b64decode(
+            image_base64
         )
 
-
-        image_array = (
-            np.frombuffer(
-                image_bytes,
-                dtype=np.uint8
-            )
+        image_array = np.frombuffer(
+            image_bytes,
+            dtype=np.uint8
         )
-
 
         frame = cv2.imdecode(
             image_array,
             cv2.IMREAD_COLOR
         )
 
-
-        return frame
-
-
-    except Exception as error:
-
-        print(
-            "Base64 decode hatasi:",
-            error
-        )
-
-        return None
-
-
-# =========================================================
-# TEK GORUNTUDEN FEATURE
-# =========================================================
-
-def features_from_base64(
-    image_base64: str
-):
-
-    try:
-
-        frame = decode_base64_image(
-            image_base64
-        )
-
-
         if frame is None:
-            return None
 
+            return None, False
 
         rgb = cv2.cvtColor(
             frame,
             cv2.COLOR_BGR2RGB
         )
 
-
         mp_image = mp.Image(
-            image_format=
-            mp.ImageFormat.SRGB,
-
+            image_format=mp.ImageFormat.SRGB,
             data=rgb
         )
 
+        if video_detector is None:
+            result = hand_detector.detect(mp_image)
+        else:
+            result = video_detector.detect_for_video(
+                mp_image, timestamp_ms
+            )
 
-        result = hand_detector.detect(
-            mp_image
-        )
-
-
-        return (
+        features = (
             extract_features_from_result(
                 result
             )
         )
 
+        hand_detected = bool(
+            result.hand_landmarks
+        )
+
+        return (
+            features,
+            hand_detected
+        )
 
     except Exception as error:
 
@@ -367,139 +329,7 @@ def features_from_base64(
             error
         )
 
-        return None
-
-
-# =========================================================
-# 30 KARE -> GRU SEQUENCE
-# =========================================================
-
-def sequence_from_base64_frames(
-    frames_base64
-):
-
-    sequence = []
-
-    last_features = None
-
-    valid_hand_frames = 0
-
-
-    for image_base64 in frames_base64:
-
-        frame = decode_base64_image(
-            image_base64
-        )
-
-
-        if frame is None:
-            continue
-
-
-        rgb = cv2.cvtColor(
-            frame,
-            cv2.COLOR_BGR2RGB
-        )
-
-
-        mp_image = mp.Image(
-            image_format=
-            mp.ImageFormat.SRGB,
-
-            data=rgb
-        )
-
-
-        result = hand_detector.detect(
-            mp_image
-        )
-
-
-        features = (
-            extract_features_from_result(
-                result
-            )
-        )
-
-
-        # El gorulduyse normal feature
-        if features is not None:
-
-            features = np.array(
-                features,
-                dtype=np.float32
-            )
-
-            last_features = (
-                features.copy()
-            )
-
-            valid_hand_frames += 1
-
-
-        # El kaybolduysa son gecerli feature
-        else:
-
-            if last_features is not None:
-
-                features = (
-                    last_features.copy()
-                )
-
-            else:
-
-                features = np.zeros(
-                    FEATURE_COUNT,
-                    dtype=np.float32
-                )
-
-
-        sequence.append(
-            features
-        )
-
-
-    if len(sequence) != SEQUENCE_LENGTH:
-
-        print(
-            "GRU sequence uzunlugu hatali:",
-            len(sequence)
-        )
-
-        return None
-
-
-    minimum_valid_frames = int(
-        SEQUENCE_LENGTH * 0.20
-    )
-
-
-    if valid_hand_frames < minimum_valid_frames:
-
-        print(
-            "GRU icin yeterli el yok:",
-            f"{valid_hand_frames}/"
-            f"{SEQUENCE_LENGTH}"
-        )
-
-        return None
-
-
-    sequence = np.array(
-        sequence,
-        dtype=np.float32
-    )
-
-
-    print(
-        "GRU sequence hazir:",
-        sequence.shape,
-        "| El:",
-        f"{valid_hand_frames}/30"
-    )
-
-
-    return sequence
+        return None, False
 
 
 # =========================================================
@@ -515,12 +345,10 @@ class RecognitionRequest(BaseModel):
 
     expectedLabel: str | None = None
 
-    features: list[float] | None = None
-
+    # Harf için
     imageBase64: str | None = None
 
-    # Yeni:
-    # Unity kelime tanimada 30 kare gonderecek
+    # Kelime için 30 kare
     framesBase64: list[str] | None = None
 
 
@@ -540,7 +368,9 @@ def health():
 
     return {
         "status": "ok",
-        "dynamicWordModel": True
+        "wordClasses": len(
+            word_class_names
+        )
     }
 
 
@@ -557,39 +387,59 @@ def recognize(
 ):
 
     print(
-        "\nIstek geldi:",
+        "Istek geldi:",
         request.modelType,
         "| Beklenen:",
         request.expectedLabel
     )
 
 
-    model_type = (
-        request.modelType
-        .lower()
-    )
-
-
     # =====================================================
     # HARF
-    # RANDOM FOREST
     # =====================================================
 
-    if model_type == "letter":
+    if request.modelType.lower() == "letter":
 
-        features = request.features
+        print(
+            "Letter image geldi mi:",
+            bool(request.imageBase64)
+        )
 
+        if request.imageBase64:
 
-        if (
-            features is None
-            and request.imageBase64
-        ):
-
-            features = (
-                features_from_base64(
-                    request.imageBase64
-                )
+            print(
+                "Base64 uzunlugu:",
+                len(request.imageBase64)
             )
+
+
+        if not request.imageBase64:
+
+            print(
+                "Harf icin imageBase64 gelmedi."
+            )
+
+            return RecognitionResult(
+                predictedLabel="",
+                confidence=0.0
+            )
+
+
+        features, hand_detected = (
+            features_from_base64(
+                request.imageBase64
+            )
+        )
+
+
+        print(
+            "Harf feature:",
+            None
+            if features is None
+            else len(features),
+            "| El bulundu:",
+            hand_detected
+        )
 
 
         if features is None:
@@ -601,6 +451,11 @@ def recognize(
 
 
         if len(features) != FEATURE_COUNT:
+
+            print(
+                "Harf feature uzunlugu hatali:",
+                len(features)
+            )
 
             return RecognitionResult(
                 predictedLabel="",
@@ -618,8 +473,9 @@ def recognize(
 
 
         probabilities = (
-            letter_model
-            .predict_proba(X)[0]
+            letter_model.predict_proba(
+                X
+            )[0]
         )
 
 
@@ -645,157 +501,130 @@ def recognize(
 
 
         print(
-            "LETTER RF ->",
+            "LETTER ->",
             predicted_label,
             f"%{confidence * 100:.2f}"
         )
 
 
         return RecognitionResult(
-            predictedLabel=
-            str(predicted_label),
-
-            confidence=
-            confidence
+            predictedLabel=predicted_label,
+            confidence=confidence
         )
 
 
     # =====================================================
-    # KELIME
-    # GRU
+    # KELİME - GRU
     # =====================================================
 
-    elif model_type == "word":
+    elif request.modelType.lower() == "word":
 
-        # Unity 30 kare gonderdiyse
-        # yeni GRU modelini kullan
-        if request.framesBase64:
-
-            if (
-                len(
-                    request.framesBase64
-                )
-                !=
-                SEQUENCE_LENGTH
-            ):
-
-                print(
-                    "30 kare bekleniyordu, gelen:",
-                    len(
-                        request.framesBase64
-                    )
-                )
-
-                return RecognitionResult(
-                    predictedLabel="",
-                    confidence=0.0
-                )
-
-
-            sequence = (
-                sequence_from_base64_frames(
-                    request.framesBase64
-                )
-            )
-
-
-            if sequence is None:
-
-                return RecognitionResult(
-                    predictedLabel="",
-                    confidence=0.0
-                )
-
-
-            # Scaler
-            sequence = (
-                sequence
-                - dynamic_mean
-            ) / dynamic_std
-
-
-            # (30,126)
-            # ->
-            # (1,30,126)
-            X = np.expand_dims(
-                sequence,
-                axis=0
-            )
-
-
-            prediction = (
-                dynamic_word_model.predict(
-                    X,
-                    verbose=0
-                )[0]
-            )
-
-
-            best_index = int(
-                np.argmax(
-                    prediction
-                )
-            )
-
-
-            predicted_label = (
-                dynamic_word_labels[
-                    best_index
-                ]
-            )
-
-
-            confidence = float(
-                prediction[
-                    best_index
-                ]
-            )
-
+        if not request.framesBase64:
 
             print(
-                "WORD GRU ->",
-                predicted_label,
-                f"%{confidence * 100:.2f}"
+                "Kelime icin framesBase64 gelmedi."
             )
-
 
             return RecognitionResult(
-                predictedLabel=
-                predicted_label,
-
-                confidence=
-                confidence
+                predictedLabel="",
+                confidence=0.0
             )
-
-
-        # ================================================
-        # GECICI FALLBACK:
-        # Unity henuz 30 kare gondermiyorsa
-        # eski Random Forest calissin
-        # ================================================
-
-        print(
-            "30 kare gelmedi."
-            " Word Random Forest fallback."
-        )
-
-
-        features = request.features
 
 
         if (
-            features is None
-            and request.imageBase64
+            len(request.framesBase64)
+            != SEQUENCE_LENGTH
         ):
 
-            features = (
-                features_from_base64(
-                    request.imageBase64
+            print(
+                "GRU frame sayisi hatali:",
+                len(request.framesBase64)
+            )
+
+            return RecognitionResult(
+                predictedLabel="",
+                confidence=0.0
+            )
+
+
+        word_start = perf_counter()
+        sequence = []
+        valid_hand_frames = 0
+        mode_name = "VIDEO" if WORD_USE_VIDEO_MODE else "IMAGE"
+
+        def collect_features(video_detector=None):
+            features_list = []
+            detected_count = 0
+            carried_count = 0
+            last_features = None
+
+            for index, frame_base64 in enumerate(request.framesBase64):
+                features, hand_detected = features_from_base64(
+                    frame_base64,
+                    video_detector=video_detector,
+                    timestamp_ms=index * WORD_FRAME_INTERVAL_MS
                 )
+
+                # Egitim verisi toplama koduyla ayni eksik kare kurali.
+                if hand_detected and features is not None:
+                    last_features = features.copy()
+                    detected_count += 1
+                elif last_features is not None:
+                    features = last_features.copy()
+                    carried_count += 1
+                else:
+                    features = np.zeros(FEATURE_COUNT, dtype=np.float32)
+
+                features_list.append(features)
+
+            return features_list, detected_count, carried_count
+
+        detector_init_ms = 0.0
+        carried_frames = 0
+
+        if WORD_USE_VIDEO_MODE:
+            try:
+                init_start = perf_counter()
+                with HandLandmarker.create_from_options(word_hand_options) as video_detector:
+                    detector_init_ms = (perf_counter() - init_start) * 1000
+                    processing_start = perf_counter()
+                    sequence, valid_hand_frames, carried_frames = collect_features(video_detector)
+                    processing_ms = (perf_counter() - processing_start) * 1000
+            except Exception as error:
+                print("VIDEO modu hatasi, IMAGE deneniyor:", error)
+                mode_name = "IMAGE (fallback)"
+                processing_start = perf_counter()
+                sequence, valid_hand_frames, carried_frames = collect_features()
+                processing_ms = (perf_counter() - processing_start) * 1000
+        else:
+            processing_start = perf_counter()
+            sequence, valid_hand_frames, carried_frames = collect_features()
+            processing_ms = (perf_counter() - processing_start) * 1000
+
+        feature_ms = (perf_counter() - word_start) * 1000
+        print(
+            f"KELIME | Mod: {mode_name} | El: {valid_hand_frames}/{SEQUENCE_LENGTH}"
+            f" | Telafi: {carried_frames} | Feature: {feature_ms:.0f} ms"
+        )
+        print(
+            f"Detector kurulum: {detector_init_ms:.0f} ms"
+            f" | 30 kare isleme: {processing_ms:.0f} ms"
+        )
+
+
+        # =================================================
+        # KONTROL
+        # =================================================
+
+        if (
+            len(sequence)
+            != SEQUENCE_LENGTH
+        ):
+
+            print(
+                "GRU sequence uzunlugu hatali:",
+                len(sequence)
             )
-
-
-        if features is None:
 
             return RecognitionResult(
                 predictedLabel="",
@@ -803,7 +632,21 @@ def recognize(
             )
 
 
-        if len(features) != FEATURE_COUNT:
+        minimum_valid_frames = int(
+            SEQUENCE_LENGTH * 0.40
+        )
+
+
+        if (
+            valid_hand_frames
+            < minimum_valid_frames
+        ):
+
+            print(
+                "GRU icin yeterli el yok:",
+                f"{valid_hand_frames}/"
+                f"{SEQUENCE_LENGTH}"
+            )
 
             return RecognitionResult(
                 predictedLabel="",
@@ -811,61 +654,108 @@ def recognize(
             )
 
 
-        X = np.array(
-            features,
+        # =================================================
+        # 30 x 126
+        # =================================================
+
+        sequence = np.array(
+            sequence,
             dtype=np.float32
-        ).reshape(
-            1,
-            -1
         )
 
 
-        probabilities = (
-            word_model
-            .predict_proba(X)[0]
+        print(
+            "GRU sequence hazir:",
+            sequence.shape,
+            "| El:",
+            f"{valid_hand_frames}/"
+            f"{SEQUENCE_LENGTH}"
         )
 
 
-        best_index = int(
+        # =================================================
+        # SCALER
+        # =================================================
+
+        sequence = (
+            sequence - word_mean
+        ) / word_std
+
+
+        # =================================================
+        # 1 x 30 x 126
+        # =================================================
+
+        sequence = np.expand_dims(
+            sequence,
+            axis=0
+        )
+
+
+        # =================================================
+        # GRU TAHMİN
+        # =================================================
+
+        prediction_start = perf_counter()
+        prediction = word_model.predict(
+            sequence,
+            verbose=0
+        )[0]
+        prediction_ms = (perf_counter() - prediction_start) * 1000
+        top_indices = np.argsort(prediction)[-3:][::-1]
+        print("Ilk 3 tahmin:", " | ".join(
+            f"{word_class_names[i]} %{prediction[i] * 100:.2f}"
+            for i in top_indices
+        ))
+        print(
+            f"GRU: {prediction_ms:.0f} ms | "
+            f"Python toplam: {(perf_counter() - word_start) * 1000:.0f} ms"
+        )
+
+
+        predicted_index = int(
             np.argmax(
-                probabilities
+                prediction
             )
-        )
-
-
-        predicted_label = (
-            word_model.classes_[
-                best_index
-            ]
         )
 
 
         confidence = float(
-            probabilities[
-                best_index
+            prediction[
+                predicted_index
+            ]
+        )
+
+
+        predicted_label = (
+            word_class_names[
+                predicted_index
             ]
         )
 
 
         print(
-            "WORD RF FALLBACK ->",
+            "WORD GRU ->",
             predicted_label,
             f"%{confidence * 100:.2f}"
         )
 
 
         return RecognitionResult(
-            predictedLabel=
-            str(predicted_label),
-
-            confidence=
-            confidence
+            predictedLabel=predicted_label,
+            confidence=confidence
         )
 
 
     # =====================================================
-    # BILINMEYEN MODEL TYPE
+    # GEÇERSİZ MODEL
     # =====================================================
+
+    print(
+        "Bilinmeyen model tipi:",
+        request.modelType
+    )
+
 
     return RecognitionResult(
         predictedLabel="",

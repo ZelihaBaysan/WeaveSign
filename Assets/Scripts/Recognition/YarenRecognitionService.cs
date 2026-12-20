@@ -21,6 +21,10 @@ public class YarenRecognitionService : RecognitionServiceBase
     // GRU kelime modeli için
     private const int WORD_SEQUENCE_LENGTH = 30;
 
+    [Header("GRU - Kelime Kaydi")]
+    [SerializeField, Range(1f, 3f)]
+    private float wordCaptureDuration = 2f;
+
 
     [Serializable]
     private class ApiRequest
@@ -152,47 +156,64 @@ public class YarenRecognitionService : RecognitionServiceBase
 
             int collectedFrames = 0;
             int attempts = 0;
+            int identicalFrames = 0;
 
-            // Kamera bazen bir kareyi boş verebilir.
-            // Bu yüzden 30 kare için en fazla 60 deneme.
-            int maxAttempts =
-                WORD_SEQUENCE_LENGTH * 2;
+            float duration = Mathf.Clamp(wordCaptureDuration, 1f, 3f);
+            float frameInterval = duration / (WORD_SEQUENCE_LENGTH - 1);
+            float captureStart = Time.realtimeSinceStartup;
+            float firstFrameTime = captureStart;
+            float lastFrameTime = captureStart;
+            float nextSampleTime = captureStart;
+            float captureDeadline = captureStart + duration + 3f;
+            string previousFrame = null;
 
-
-            while (
-                collectedFrames <
-                WORD_SEQUENCE_LENGTH
-                &&
-                attempts < maxAttempts
-            )
+            while (collectedFrames < WORD_SEQUENCE_LENGTH &&
+                   Time.realtimeSinceStartup < captureDeadline)
             {
-                attempts++;
+                float now = Time.realtimeSinceStartup;
+                WebCamTexture camera = webcamCapture.GetTexture();
 
-
-                string frameBase64 =
-                    webcamCapture
-                        .GetFrameBase64();
-
-
-                if (
-                    !string.IsNullOrEmpty(
-                        frameBase64
-                    )
-                )
+                // Sadece Unity'nin yeni kamera verisi aldigi kareyi kullan.
+                if (now < nextSampleTime ||
+                    !webcamCapture.IsCameraReady() ||
+                    camera == null || !camera.didUpdateThisFrame)
                 {
-                    frames[
-                        collectedFrames
-                    ] = frameBase64;
-
-                    collectedFrames++;
+                    yield return null;
+                    continue;
                 }
 
+                attempts++;
+                string frameBase64 = webcamCapture.GetFrameBase64();
 
-                // Yaklaşık 30 FPS
-                yield return new WaitForSeconds(
-                    0.033f
-                );
+                if (!string.IsNullOrEmpty(frameBase64))
+                {
+                    if (previousFrame != null && frameBase64 == previousFrame)
+                        identicalFrames++;
+
+                    if (collectedFrames == 0)
+                        firstFrameTime = now;
+
+                    frames[collectedFrames] = frameBase64;
+                    collectedFrames++;
+                    previousFrame = frameBase64;
+                    lastFrameTime = now;
+
+                    // Geciken kareleri arka arkaya alarak telafi etme.
+                    nextSampleTime = now + frameInterval;
+                }
+
+                // Ayni Unity karesinde ikinci kez kayit alma.
+                if (collectedFrames < WORD_SEQUENCE_LENGTH)
+                    yield return null;
             }
+
+            Debug.Log(
+                $"GRU KAYIT -> Hedef: {duration:F2} s" +
+                $" | Gercek sure: {lastFrameTime - firstFrameTime:F2} s" +
+                $" | Yeni kamera karesi: {collectedFrames}/{WORD_SEQUENCE_LENGTH}" +
+                $" | Ayni ard arda Base64: {identicalFrames}" +
+                $" | Deneme: {attempts}"
+            );
 
 
             if (
@@ -324,8 +345,18 @@ public class YarenRecognitionService : RecognitionServiceBase
             );
 
 
+            float apiStart = Time.realtimeSinceStartup;
+
             yield return
                 webRequest.SendWebRequest();
+
+            if (request.modelType == RecognitionModelType.Word)
+            {
+                Debug.Log(
+                    $"GRU API -> Toplam: " +
+                    $"{(Time.realtimeSinceStartup - apiStart) * 1000f:F0} ms"
+                );
+            }
 
 
             // =================================================
