@@ -25,6 +25,24 @@ public class YarenRecognitionService : RecognitionServiceBase
     [SerializeField, Range(1f, 3f)]
     private float wordCaptureDuration = 2f;
 
+    // Dynamic letters use the same 2-second window as the new collector.
+    private const int STATIC_LETTER_FRAMES = 3;
+
+    public static bool IsDynamicLetter(string label)
+    {
+        switch (label)
+        {
+            case "Ğ":
+            case "İ":
+            case "Ö":
+            case "Ş":
+            case "Ü":
+                return true;
+            default:
+                return false;
+        }
+    }
+
 
     [Serializable]
     private class ApiRequest
@@ -133,16 +151,15 @@ public class YarenRecognitionService : RecognitionServiceBase
 
 
         // =================================================
-        // KELİME -> 30 KARE
+        // KELİME / HAREKETLİ HARF -> 30 KARE
         // =================================================
 
-        if (
-            request.modelType ==
-            RecognitionModelType.Word
-        )
+        bool isWord = request.modelType == RecognitionModelType.Word;
+        bool isDynamicLetter = !isWord && IsDynamicLetter(request.expectedLabel);
+        if (isWord || isDynamicLetter)
         {
             Debug.Log(
-                "GRU kelime modeli icin "
+                (isWord ? "GRU kelime modeli icin " : "GRU harf modeli icin ")
                 + WORD_SEQUENCE_LENGTH
                 + " kare toplanacak."
             );
@@ -158,13 +175,13 @@ public class YarenRecognitionService : RecognitionServiceBase
             int attempts = 0;
             int identicalFrames = 0;
 
-            float duration = Mathf.Clamp(wordCaptureDuration, 1f, 3f);
+            float duration = isWord ? Mathf.Clamp(wordCaptureDuration, 1f, 3f) : 2f;
             float frameInterval = duration / (WORD_SEQUENCE_LENGTH - 1);
             float captureStart = Time.realtimeSinceStartup;
             float firstFrameTime = captureStart;
             float lastFrameTime = captureStart;
             float nextSampleTime = captureStart;
-            float captureDeadline = captureStart + duration + 3f;
+            float captureDeadline = captureStart + duration + (isWord ? 3f : 5f);
             string previousFrame = null;
 
             while (collectedFrames < WORD_SEQUENCE_LENGTH &&
@@ -254,7 +271,7 @@ public class YarenRecognitionService : RecognitionServiceBase
 
 
         // =================================================
-        // HARF -> TEK KARE
+        // STATİK HARF -> 3 KARE
         // =================================================
 
         else
@@ -265,40 +282,34 @@ public class YarenRecognitionService : RecognitionServiceBase
             );
 
 
-            string imageBase64 =
-                webcamCapture
-                    .GetFrameBase64();
+            // Sample distinct camera updates instead of trusting a single image.
+            var frames = new System.Collections.Generic.List<string>();
+            float deadline = Time.realtimeSinceStartup + 1f;
+            while (frames.Count < STATIC_LETTER_FRAMES && Time.realtimeSinceStartup < deadline)
+            {
+                WebCamTexture camera = webcamCapture.GetTexture();
+                if (webcamCapture.IsCameraReady() && camera != null && camera.didUpdateThisFrame)
+                {
+                    string frame = webcamCapture.GetFrameBase64();
+                    if (!string.IsNullOrEmpty(frame))
+                        frames.Add(frame);
+                    if (frames.Count < STATIC_LETTER_FRAMES)
+                        yield return new WaitForSecondsRealtime(0.08f);
+                }
+                else
+                    yield return null;
+            }
 
-
-            if (
-                string.IsNullOrEmpty(
-                    imageBase64
-                )
-            )
+            if (frames.Count == 0)
             {
                 SetCountdownText("");
-
-                Debug.LogError(
-                    "Kameradan goruntu "
-                    + "alinamadi."
-                );
-
-                onResult?.Invoke(
-                    new RecognitionResult(
-                        "",
-                        0f
-                    )
-                );
-
+                Debug.LogError("Kameradan goruntu alinamadi.");
+                onResult?.Invoke(new RecognitionResult("", 0f));
                 yield break;
             }
 
-
-            apiRequest.imageBase64 =
-                imageBase64;
-
-            apiRequest.framesBase64 =
-                null;
+            apiRequest.imageBase64 = frames[0]; // backwards compatible
+            apiRequest.framesBase64 = frames.ToArray();
         }
 
 

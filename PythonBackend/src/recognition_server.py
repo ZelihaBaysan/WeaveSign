@@ -12,6 +12,11 @@ import tensorflow as tf
 from fastapi import FastAPI
 from pydantic import BaseModel
 
+from .letter_pipeline import (
+    is_dynamic_letter, extract_frame, normalize_sequence, predict_label,
+    static_probabilities, load_dynamic_bundle, dynamic_probabilities, MIN_HAND_FRAMES, THRESHOLD
+)
+
 
 # =========================================================
 # PATHS
@@ -68,11 +73,28 @@ WORD_FRAME_INTERVAL_MS = 33
 # HARF MODELİ
 # =========================================================
 
-letter_model = joblib.load(
-    LETTER_MODEL_PATH
-)
+# Candidate is a portable Random Forest trained on the user's 24 static classes.
+# The old pickle remains a fallback and is never overwritten.
+from .static_letter_v2 import PortableForest
+static_model_path = PROJECT_ROOT / "models" / "alphabet_rf_v2.npz"
+try:
+    letter_model = PortableForest(static_model_path)
+    static_letter_version = "RF V2"
+except Exception as error:
+    print("RF V2 kullanilamadi, eski harf modeline donuluyor:", error)
+    letter_model = joblib.load(LETTER_MODEL_PATH)
+    letter_model.n_jobs = 1
+    static_letter_version = "RF V1"
+print("Statik harf modeli:", static_letter_version)
 
-letter_model.n_jobs = 1
+# Optional candidate. Missing or incompatible files must not break the word model.
+try:
+    dynamic_letter_bundle = load_dynamic_bundle(PROJECT_ROOT / "models", tf.keras)
+except Exception as error:
+    print("Dinamik harf GRU yuklenemedi:", error)
+    dynamic_letter_bundle = None
+
+print("Dinamik harf GRU V2 hazir:", dynamic_letter_bundle is not None)
 
 
 # =========================================================
@@ -158,6 +180,17 @@ word_hand_options = HandLandmarkerOptions(
     min_hand_detection_confidence=0.3,
     min_hand_presence_confidence=0.3,
     min_tracking_confidence=0.3
+)
+
+
+# Match the original dynamic-letter data collector. Separate from word options.
+dynamic_letter_options = HandLandmarkerOptions(
+    base_options=BaseOptions(model_asset_path=str(HAND_MODEL_PATH)),
+    running_mode=RunningMode.VIDEO,
+    num_hands=2,
+    min_hand_detection_confidence=0.5,
+    min_hand_presence_confidence=0.5,
+    min_tracking_confidence=0.5
 )
 
 
@@ -258,7 +291,8 @@ def extract_features_from_result(
 def features_from_base64(
     image_base64: str,
     video_detector=None,
-    timestamp_ms: int = 0
+    timestamp_ms: int = 0,
+    raw_coordinates: bool = False
 ):
 
     try:
@@ -308,9 +342,7 @@ def features_from_base64(
             )
 
         features = (
-            extract_features_from_result(
-                result
-            )
+            extract_frame(result) if raw_coordinates else extract_features_from_result(result)
         )
 
         hand_detected = bool(
@@ -368,6 +400,9 @@ def health():
 
     return {
         "status": "ok",
+        "dynamicLetterReady": dynamic_letter_bundle is not None,
+        "staticLetterModel": static_letter_version,
+        "staticLetterClasses": [str(c) for c in letter_model.classes_],
         "wordClasses": len(
             word_class_names
         )
@@ -399,118 +434,69 @@ def recognize(
     # =====================================================
 
     if request.modelType.lower() == "letter":
+        failed = RecognitionResult(predictedLabel="", confidence=0.0)
+        # The selected exercise determines which model to use, not the prediction.
+        if is_dynamic_letter(request.expectedLabel):
+            if dynamic_letter_bundle is None:
+                print("Dinamik harf GRU V2 hazir degil.")
+                return failed
+            if not request.framesBase64 or len(request.framesBase64) != SEQUENCE_LENGTH:
+                print("Dinamik harf icin 30 kare gerekli.")
+                return failed
+            sequence = []
+            valid_count = 0
+            try:
+                with HandLandmarker.create_from_options(dynamic_letter_options) as detector:
+                    for i, frame in enumerate(request.framesBase64):
+                        features, detected = features_from_base64(
+                            frame, video_detector=detector, timestamp_ms=i * 69,
+                            raw_coordinates=True
+                        )
+                        if detected and features is not None and np.any(features):
+                            valid_count += 1
+                            sequence.append(features)
+                        else:
+                            # Missing frames remain zero exactly as in training.
+                            sequence.append(np.zeros(FEATURE_COUNT, dtype=np.float32))
+                if valid_count < MIN_HAND_FRAMES:
+                    print(f"HARF GRU: Yetersiz el algisi {valid_count}/30")
+                    return failed
+                model, labels, mean, std = dynamic_letter_bundle
+                # All six Turkish dynamic variants in the supplied data use both hands.
+                # This is a conservative coverage check, not a trained negative classifier.
+                present = np.any(np.abs(np.asarray(sequence).reshape(30, 2, 63)) > 1e-8, axis=2)
+                both_count = int(np.sum(present.all(axis=1)))
+                if both_count < 18:
+                    print(f"HARF GRU: Iki el yeterince gorunmuyor {both_count}/30")
+                    return failed
+                probabilities = dynamic_probabilities(model, sequence, mean, std)
+                label, confidence, scores = predict_label(probabilities, labels, THRESHOLD)
+                print(f"HARF GRU | El: {valid_count}/30 | {label} %{confidence*100:.2f} | {scores}")
+                if label == "RED":
+                    return RecognitionResult(predictedLabel="", confidence=confidence)
+                return RecognitionResult(predictedLabel=label, confidence=confidence)
+            except Exception as error:
+                print("Dinamik harf isleme hatasi:", error)
+                return failed
 
-        print(
-            "Letter image geldi mi:",
-            bool(request.imageBase64)
-        )
-
-        if request.imageBase64:
-
-            print(
-                "Base64 uzunlugu:",
-                len(request.imageBase64)
-            )
-
-
-        if not request.imageBase64:
-
-            print(
-                "Harf icin imageBase64 gelmedi."
-            )
-
-            return RecognitionResult(
-                predictedLabel="",
-                confidence=0.0
-            )
-
-
-        features, hand_detected = (
-            features_from_base64(
-                request.imageBase64
-            )
-        )
-
-
-        print(
-            "Harf feature:",
-            None
-            if features is None
-            else len(features),
-            "| El bulundu:",
-            hand_detected
-        )
-
-
-        if features is None:
-
-            return RecognitionResult(
-                predictedLabel="",
-                confidence=0.0
-            )
-
-
-        if len(features) != FEATURE_COUNT:
-
-            print(
-                "Harf feature uzunlugu hatali:",
-                len(features)
-            )
-
-            return RecognitionResult(
-                predictedLabel="",
-                confidence=0.0
-            )
-
-
-        X = np.array(
-            features,
-            dtype=np.float32
-        ).reshape(
-            1,
-            -1
-        )
-
-
-        probabilities = (
-            letter_model.predict_proba(
-                X
-            )[0]
-        )
-
-
-        best_index = int(
-            np.argmax(
-                probabilities
-            )
-        )
-
-
-        predicted_label = (
-            letter_model.classes_[
-                best_index
-            ]
-        )
-
-
-        confidence = float(
-            probabilities[
-                best_index
-            ]
-        )
-
-
-        print(
-            "LETTER ->",
-            predicted_label,
-            f"%{confidence * 100:.2f}"
-        )
-
-
-        return RecognitionResult(
-            predictedLabel=predicted_label,
-            confidence=confidence
-        )
+        # Static signs: use up to three fresh frames; old one-frame clients still work.
+        frames = (request.framesBase64 or [])[:3]
+        if not frames and request.imageBase64:
+            frames = [request.imageBase64]
+        observations = []
+        for frame in frames:
+            features, detected = features_from_base64(frame)
+            if detected and features is not None:
+                observations.append(features)
+        probabilities = static_probabilities(letter_model, observations)
+        if probabilities is None:
+            print("HARF RF: Gecerli el goruntusu yok.")
+            return failed
+        best = int(np.argmax(probabilities))
+        label = str(letter_model.classes_[best])
+        confidence = float(probabilities[best])
+        print(f"HARF {static_letter_version} | El: {len(observations)}/{len(frames)} | {label} %{confidence*100:.2f}")
+        return RecognitionResult(predictedLabel=label, confidence=confidence)
 
 
     # =====================================================
