@@ -1,4 +1,6 @@
 using System.Collections;
+using System.Collections.Generic;
+using System.Linq;
 using UnityEngine;
 using UnityEngine.UI;
 using TMPro;
@@ -37,6 +39,7 @@ public class BattleManager : MonoBehaviour
     [Header("Sonuç Ekranı")]
     public GameObject resultPanel;
     public TMP_Text winnerText;
+    public TMP_Text weakSignsText;
 
     [Header("Sistemler")]
     public RecognitionServiceBase recognitionService;
@@ -49,8 +52,29 @@ public class BattleManager : MonoBehaviour
     private bool gameOver = false;
 
     private SpellCard selectedCard;
-
     private BattleState currentState;
+
+
+    // =====================================================
+    // ZAYIF İŞARET TAKİBİ
+    // =====================================================
+
+    private class BattleWordStat
+    {
+        public string word;
+        public int attempts;
+        public int failures;
+        public int totalScore;
+    }
+
+    private Dictionary<string, BattleWordStat>
+        player1Stats =
+            new Dictionary<string, BattleWordStat>();
+
+    private Dictionary<string, BattleWordStat>
+        player2Stats =
+            new Dictionary<string, BattleWordStat>();
+
 
     void Start()
     {
@@ -69,6 +93,7 @@ public class BattleManager : MonoBehaviour
         UpdateUI();
     }
 
+
     void SetupHealthBars()
     {
         if (player1HPBar != null)
@@ -86,6 +111,7 @@ public class BattleManager : MonoBehaviour
         }
     }
 
+
     void SetState(BattleState newState)
     {
         currentState = newState;
@@ -94,6 +120,7 @@ public class BattleManager : MonoBehaviour
             "BATTLE STATE → " + currentState
         );
     }
+
 
     public void SelectCard(SpellCard card)
     {
@@ -120,6 +147,7 @@ public class BattleManager : MonoBehaviour
             PreparationCountdown()
         );
     }
+
 
     IEnumerator PreparationCountdown()
     {
@@ -204,6 +232,7 @@ public class BattleManager : MonoBehaviour
         ApplyRecognitionResult(result);
     }
 
+
     void ApplyRecognitionResult(
         RecognitionResult result
     )
@@ -238,6 +267,18 @@ public class BattleManager : MonoBehaviour
         bool failed =
             !correctPrediction ||
             score < 50;
+
+
+        // =================================================
+        // ZAYIF İŞARETİ KAYDET
+        // =================================================
+
+        RecordBattleWordResult(
+            selectedCard.displayName,
+            score,
+            failed
+        );
+
 
         if (failed)
         {
@@ -304,6 +345,166 @@ public class BattleManager : MonoBehaviour
         );
     }
 
+
+    // =====================================================
+    // DÜELLO PERFORMANS KAYDI
+    // =====================================================
+
+    void RecordBattleWordResult(
+        string word,
+        int score,
+        bool failed
+    )
+    {
+        Dictionary<string, BattleWordStat> stats =
+            currentPlayer == 1
+            ? player1Stats
+            : player2Stats;
+
+        if (!stats.ContainsKey(word))
+        {
+            stats[word] =
+                new BattleWordStat
+                {
+                    word = word,
+                    attempts = 0,
+                    failures = 0,
+                    totalScore = 0
+                };
+        }
+
+        BattleWordStat stat =
+            stats[word];
+
+        stat.attempts++;
+        stat.totalScore += score;
+
+        if (failed)
+        {
+            stat.failures++;
+        }
+
+        Debug.Log(
+            "OYUNCU "
+            + currentPlayer
+            + " -> "
+            + word
+            + " | Deneme: "
+            + stat.attempts
+            + " | Hata: "
+            + stat.failures
+            + " | Ort. Skor: "
+            + GetAverageScore(stat)
+        );
+    }
+
+
+    float GetAverageScore(
+        BattleWordStat stat
+    )
+    {
+        if (
+            stat == null ||
+            stat.attempts == 0
+        )
+        {
+            return 0f;
+        }
+
+        return (float)stat.totalScore
+            / stat.attempts;
+    }
+
+
+    List<BattleWordStat> GetWeakestSigns(
+        Dictionary<string, BattleWordStat> stats,
+        int count = 3
+    )
+    {
+        return stats.Values
+
+            // Önce en çok hata yapılan
+            .OrderByDescending(
+                stat => stat.failures
+            )
+
+            // Sonra ortalama skoru düşük olan
+            .ThenBy(
+                stat => GetAverageScore(stat)
+            )
+
+            .Take(count)
+            .ToList();
+    }
+
+
+    string BuildWeakSignsText(
+        Dictionary<string, BattleWordStat> stats
+    )
+    {
+        List<BattleWordStat> weakest =
+            GetWeakestSigns(
+                stats,
+                3
+            );
+
+        if (weakest.Count == 0)
+        {
+            return "Veri yok";
+        }
+
+        List<string> words =
+            new List<string>();
+
+        foreach (BattleWordStat stat in weakest)
+        {
+            int averageScore =
+                Mathf.RoundToInt(
+                    GetAverageScore(stat)
+                );
+
+            words.Add(
+                stat.word
+                + " (%"
+                + averageScore
+                + ")"
+            );
+        }
+
+        return string.Join(
+            ", ",
+            words
+        );
+    }
+
+
+    void UpdateWeakSignsSummary()
+    {
+        if (weakSignsText == null)
+        {
+            return;
+        }
+
+        string player1Weak =
+            BuildWeakSignsText(
+                player1Stats
+            );
+
+        string player2Weak =
+            BuildWeakSignsText(
+                player2Stats
+            );
+
+        weakSignsText.text =
+            "EN ÇOK ZORLANDIĞIN İŞARETLER\n\n"
+            + "Oyuncu 1: "
+            + player1Weak
+            + "\n"
+            + "Oyuncu 2: "
+            + player2Weak;
+    }
+
+
     void ApplyFailure(
         RecognitionResult result,
         int score
@@ -321,6 +522,7 @@ public class BattleManager : MonoBehaviour
             "\nSKOR: %" +
             score;
     }
+
 
     void ApplyAttack(
         int finalDamage,
@@ -370,6 +572,7 @@ public class BattleManager : MonoBehaviour
                 finalDamage;
         }
     }
+
 
     void ApplyHeal(
         int healAmount,
@@ -436,6 +639,7 @@ public class BattleManager : MonoBehaviour
         }
     }
 
+
     IEnumerator PrepareNextTurn()
     {
         yield return new WaitForSeconds(2.5f);
@@ -451,6 +655,7 @@ public class BattleManager : MonoBehaviour
         );
     }
 
+
     void ChangeTurn()
     {
         if (currentPlayer == 1)
@@ -463,6 +668,7 @@ public class BattleManager : MonoBehaviour
         }
     }
 
+
     void CheckGameOver()
     {
         if (
@@ -473,6 +679,7 @@ public class BattleManager : MonoBehaviour
             gameOver = true;
         }
     }
+
 
     void UpdateUI()
     {
@@ -540,6 +747,10 @@ public class BattleManager : MonoBehaviour
                 winnerText.text =
                     "OYUNCU 1 KAZANDI!";
             }
+
+
+            // Düello sonu zayıf işaret özeti
+            UpdateWeakSignsSummary();
         }
         else
         {
@@ -549,10 +760,12 @@ public class BattleManager : MonoBehaviour
         }
     }
 
+
     public void RestartBattle()
     {
         SceneManager.LoadScene("Battle");
     }
+
 
     public void GoToMainMenu()
     {
